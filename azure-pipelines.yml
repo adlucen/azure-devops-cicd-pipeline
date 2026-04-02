@@ -1,0 +1,173 @@
+# ============================================================
+# azure-pipelines.yml — CI/CD for a .NET 8 Blazor + Bicep project
+#
+# Stages:
+#   1. Build        — dotnet build & publish Blazor Server app
+#   2. DeployInfra  — deploy Bicep templates at subscription scope
+#   3. DeployApp    — deploy web app artifact to Azure App Service
+#   4. PostDeploy   — upload and publish PowerShell runbook
+#
+# NOTE: Illustrative sample. Production pipeline includes:
+#       - Integration test stage with Playwright against a staging slot
+#       - Slot swap to production after tests pass
+#       - Approval gate on the Production environment
+#       - Separate pipeline for runbook-only deployments
+#       All secrets are stored in Azure DevOps variable groups linked
+#       to Azure Key Vault — never hardcoded in YAML.
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - docs/**
+      - '*.md'
+
+variables:
+  - group: azure-endpoint-portal-vars   # Contains: AZURE_SUBSCRIPTION_ID, AAD_CLIENT_ID, AAD_TENANT_ID
+  - name: dotnetVersion
+    value: '8.x'
+  - name: buildConfiguration
+    value: Release
+  - name: artifactName
+    value: webapp-drop
+
+pool:
+  vmImage: ubuntu-latest
+
+# ── Stage 1: Build ─────────────────────────────────────────────────────────────
+stages:
+- stage: Build
+  displayName: Build & Test
+  jobs:
+  - job: BuildJob
+    displayName: dotnet build + publish
+    steps:
+    - task: UseDotNet@2
+      displayName: Install .NET $(dotnetVersion)
+      inputs:
+        version: $(dotnetVersion)
+
+    - task: DotNetCoreCLI@2
+      displayName: Restore NuGet packages
+      inputs:
+        command: restore
+        projects: '**/*.csproj'
+
+    - task: DotNetCoreCLI@2
+      displayName: Build solution
+      inputs:
+        command: build
+        projects: '**/*.sln'
+        arguments: '--configuration $(buildConfiguration) --no-restore'
+
+    - task: DotNetCoreCLI@2
+      displayName: Publish web app
+      inputs:
+        command: publish
+        publishWebProjects: true
+        arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)/webapp'
+        zipAfterPublish: true
+
+    - publish: $(Build.ArtifactStagingDirectory)/webapp
+      artifact: $(artifactName)
+      displayName: Publish artifact
+
+# ── Stage 2: Deploy Infrastructure ────────────────────────────────────────────
+- stage: DeployInfra
+  displayName: Deploy Bicep Infrastructure
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - deployment: BicepDeploy
+    displayName: az deployment sub create
+    environment: Development
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: Deploy subscription-scoped Bicep
+            name: BicepOutput
+            inputs:
+              azureSubscription: azure-service-connection
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                OUTPUT=$(az deployment sub create \
+                  --name "deploy-$(Build.BuildNumber)" \
+                  --location westeurope \
+                  --template-file infra/main.bicep \
+                  --parameters \
+                      environmentName=dev \
+                      location=westeurope \
+                      aadClientId=$(AAD_CLIENT_ID) \
+                      aadTenantId=$(AAD_TENANT_ID) \
+                  --query properties.outputs \
+                  --output json)
+
+                echo "##vso[task.setvariable variable=WEBAPP_NAME;isOutput=true]$(echo $OUTPUT | jq -r '.WEBAPP_NAME.value')"
+                echo "##vso[task.setvariable variable=WORKSPACE_ID;isOutput=true]$(echo $OUTPUT | jq -r '.LOG_ANALYTICS_WORKSPACE_ID.value')"
+
+# ── Stage 3: Deploy Web App ────────────────────────────────────────────────────
+- stage: DeployApp
+  displayName: Deploy Blazor App to App Service
+  dependsOn: DeployInfra
+  condition: succeeded()
+  variables:
+    WEBAPP_NAME: $[ stageDependencies.DeployInfra.BicepDeploy.outputs['BicepOutput.WEBAPP_NAME'] ]
+  jobs:
+  - deployment: WebAppDeploy
+    displayName: az webapp deploy
+    environment: Development
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: $(artifactName)
+
+          - task: AzureCLI@2
+            displayName: Deploy to App Service
+            inputs:
+              azureSubscription: azure-service-connection
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                ZIP=$(find $(Pipeline.Workspace)/$(artifactName) -name '*.zip' | head -1)
+                az webapp deploy \
+                  --name $(WEBAPP_NAME) \
+                  --resource-group rg-dev-$(Build.BuildNumber) \
+                  --src-path "$ZIP" \
+                  --type zip
+
+# ── Stage 4: Post-Deploy — Upload Runbook ─────────────────────────────────────
+- stage: PostDeploy
+  displayName: Upload Automation Runbook
+  dependsOn: DeployApp
+  condition: succeeded()
+  jobs:
+  - job: UploadRunbook
+    displayName: Publish runbook to Automation Account
+    steps:
+    - task: AzureCLI@2
+      displayName: Import and publish runbook
+      inputs:
+        azureSubscription: azure-service-connection
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          az automation runbook replace-content \
+            --automation-account-name $(AUTOMATION_ACCOUNT_NAME) \
+            --resource-group $(AUTOMATION_RG) \
+            --name Invoke-EndpointAutomation \
+            --content @scripts/Invoke-EndpointAutomation.ps1
+
+          az automation runbook publish \
+            --automation-account-name $(AUTOMATION_ACCOUNT_NAME) \
+            --resource-group $(AUTOMATION_RG) \
+            --name Invoke-EndpointAutomation
